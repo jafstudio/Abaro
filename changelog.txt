@@ -1,0 +1,2 @@
+1.0.0 - Project release
+1.1.0 - Project update (Resolved issues in time and class serialization, the external sorter and grouper, the cluster scheduler and workers, the SQL parser and optimizer (multi-table joins, grouping by expressions, CSV column pruning, CAST/getField for MAP and STRUCT types), empty global aggregations, and stream processing).
