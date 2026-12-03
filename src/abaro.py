@@ -43,7 +43,7 @@ import uuid
 import weakref
 import zlib
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "AbaroError", "AbaroConfigurationError", "AbaroContextError", "AbaroSessionError",
@@ -294,8 +294,17 @@ def _parse_iso_time(text: str) -> datetime.time | None:
         return None
     fraction = match.group(4) or ""
     microsecond = int((fraction + "000000")[:6]) if fraction else 0
+    tz_text = match.group(5)
+    tzinfo = None
     try:
-        return datetime.time(int(match.group(1)), int(match.group(2)), int(match.group(3) or 0), microsecond)
+        if tz_text:
+            if tz_text == "Z":
+                tzinfo = datetime.timezone.utc
+            else:
+                sign = 1 if tz_text[0] == "+" else -1
+                digits = tz_text[1:].replace(":", "")
+                tzinfo = datetime.timezone(sign * datetime.timedelta(hours=int(digits[:2]), minutes=int(digits[2:])))
+        return datetime.time(int(match.group(1)), int(match.group(2)), int(match.group(3) or 0), microsecond, tzinfo)
     except ValueError:
         return None
 
@@ -1144,26 +1153,32 @@ class AbaroFunctionSerializer:
         if kind == "class":
             module_name = spec.get("module")
             qualname = spec.get("qualname")
-            carrier = sys.modules[__name__]
-            target = carrier
-            resolved = True
-            try:
-                for part in qualname.split("."):
-                    target = getattr(target, part)
-            except AttributeError:
-                resolved = False
-            if not resolved:
+            target = None
+            found = False
+            if module_name and module_name != __name__:
                 try:
                     carrier = importlib.import_module(module_name)
                     target = carrier
                     for part in qualname.split("."):
                         target = getattr(target, part)
+                    found = True
                 except (ImportError, AttributeError):
-                    raise AbaroFunctionTransportError(
-                        "class {}.{} referenced by transported function is not importable in this process".format(
-                            module_name, qualname
-                        )
-                    ) from None
+                    found = False
+            if not found:
+                try:
+                    carrier = sys.modules[__name__]
+                    target = carrier
+                    for part in qualname.split("."):
+                        target = getattr(target, part)
+                    found = True
+                except AttributeError:
+                    found = False
+            if not found:
+                raise AbaroFunctionTransportError(
+                    "class {}.{} referenced by transported function is not importable in this process".format(
+                        module_name, qualname
+                    )
+                )
             return target
         if kind == "builtin":
             builtin_name = spec.get("name")
@@ -1283,8 +1298,8 @@ class AbaroRangePartitioner(AbaroPartitioner):
             return 0
         position = bisect.bisect_right(self.boundaries, key)
         if self.descending:
-            return self.numPartitions - 1 - position
-        return position
+            position = self.numPartitions - 1 - position
+        return max(0, min(self.numPartitions - 1, position))
 
     def _transport_spec(self) -> dict:
         return {"kind": "range", "numPartitions": self.numPartitions, "boundaries": self.boundaries,
@@ -1523,24 +1538,32 @@ class AbaroExternalSorter:
         return self.key_fn(aux)
 
     def sorted(self, iterable, reverse: bool = False):
-        for item in iterable:
-            aux = self._aux_of(item)
-            pair = (aux, item)
-            self._pairs.append(pair)
-            self._pairs_bytes += _deep_size(pair) + 64
-            if self._pairs_bytes >= self.buffer_bytes:
-                self._spill(reverse)
-        if not self._runs:
-            ordered = sorted(self._pairs, key=lambda pair: self._key_of(pair[0]), reverse=reverse)
-            return (pair[1] for pair in ordered)
-        if self._pairs:
-            self._spill(reverse)
-        merged = heapq.merge(
-            *[self._run_iter(run) for run in self._runs],
-            key=lambda pair: self._key_of(pair[0]),
-            reverse=reverse,
-        )
-        return (pair[1] for pair in merged)
+        def _iterate():
+            try:
+                for item in iterable:
+                    aux = self._aux_of(item)
+                    pair = (aux, item)
+                    self._pairs.append(pair)
+                    self._pairs_bytes += _deep_size(pair) + 64
+                    if self._pairs_bytes >= self.buffer_bytes:
+                        self._spill(reverse)
+                if not self._runs:
+                    ordered = sorted(self._pairs, key=lambda pair: self._key_of(pair[0]), reverse=reverse)
+                    for pair in ordered:
+                        yield pair[1]
+                    return
+                if self._pairs:
+                    self._spill(reverse)
+                merged = heapq.merge(
+                    *[self._run_iter(run) for run in self._runs],
+                    key=lambda pair: self._key_of(pair[0]),
+                    reverse=reverse,
+                )
+                for pair in merged:
+                    yield pair[1]
+            finally:
+                self.cleanup()
+        return _iterate()
 
     def _run_iter(self, run_path: str):
         yield from iter_block_file(run_path)
@@ -1611,21 +1634,24 @@ class AbaroExternalGrouper:
         self._runs.append(run_path)
 
     def result(self):
-        if not self._runs:
-            yield from self._groups.items()
-            return
-        if self._groups:
-            self._spill()
-        merged = heapq.merge(*[iter_block_file(run) for run in self._runs], key=lambda pair: pair[0])
-        for key, group in itertools.groupby(merged, key=lambda pair: pair[0]):
-            states = [state for _, state in group]
-            if self.merge_values is None:
-                yield key, list(itertools.chain.from_iterable(states))
-            else:
-                final = states[0]
-                for state in states[1:]:
-                    final = self.merge_values(final, state)
-                yield key, final
+        try:
+            if not self._runs:
+                yield from list(self._groups.items())
+                return
+            if self._groups:
+                self._spill()
+            merged = heapq.merge(*[iter_block_file(run) for run in self._runs], key=lambda pair: pair[0])
+            for key, group in itertools.groupby(merged, key=lambda pair: pair[0]):
+                states = [state for _, state in group]
+                if self.merge_values is None:
+                    yield key, list(itertools.chain.from_iterable(states))
+                else:
+                    final = states[0]
+                    for state in states[1:]:
+                        final = self.merge_values(final, state)
+                    yield key, final
+        finally:
+            self.cleanup()
 
     def cleanup(self) -> None:
         for run_path in self._runs:
@@ -4714,7 +4740,7 @@ class AbaroRDD:
             seen = set()
         marker = id(self)
         if marker in seen or depth > 12:
-            return ["{}<recursive>".format(self._op_name)]
+            return ["{}<recursive>".format(self._opName)]
         seen = seen | {marker}
         cached = " [cached:{}]".format(self._storageLevel.name) if self._storageLevel else ""
         lines = ["{} partitions={}{}".format(self._describe_name(), self._num_partitions, cached)]
@@ -6011,12 +6037,12 @@ class AbaroCoordinator:
                          "state": "PENDING", "workerId": None}
                 stage["tasks"][task_id] = entry
                 self._task_queue.append(entry)
-        with self._condition:
+            worker_table = self._worker_table_locked()
+            jobs_queued = len(self._task_queue)
             self._condition.notify_all()
-        worker_table = self._worker_table_locked()
         try:
             conn.send(AbaroProtocol.STAGE_ACCEPTED, {
-                "stageId": stage_id, "jobsQueued": len(self._task_queue), "workers": worker_table,
+                "stageId": stage_id, "jobsQueued": jobs_queued, "workers": worker_table,
             })
         except (AbaroNetworkError, AbaroProtocolError, AbaroTimeoutError, AbaroSerializationError):
             return
@@ -6084,13 +6110,15 @@ class AbaroCoordinator:
         while self._running:
             with self._condition:
                 self._condition.wait(0.1)
+                remaining = collections.deque()
                 while self._task_queue:
-                    entry = self._task_queue[0]
+                    entry = self._task_queue.popleft()
                     worker = self._pick_worker_locked(entry)
                     if worker is None:
-                        break
-                    self._task_queue.popleft()
-                    self._dispatch_task_locked(worker, entry)
+                        remaining.append(entry)
+                    else:
+                        self._dispatch_task_locked(worker, entry)
+                self._task_queue = remaining
                 for stage_id in [sid for sid, stage in self._stages.items()
                                  if stage.get("jobResults", 0) >= len(stage["tasks"])
                                  and stage["tasks"]]:
@@ -6262,6 +6290,7 @@ class AbaroWorker:
         else:
             self._executor = AbaroThreadExecutor(self._cores, label=self._id)
         self._fetch_clients: dict = {}
+        self._fetch_peer_locks: dict = {}
         self._fetch_lock = threading.Lock()
 
     @property
@@ -6326,7 +6355,7 @@ class AbaroWorker:
         ack = conn.recv_expect(AbaroProtocol.REGISTER_WORKER_ACK)
         self._id = ack.get("workerId") or self._id
         _ABARO_LOG.info("worker %s registered with coordinator at %s", self._id, self._address)
-        heartbeat = threading.Thread(target=self._heartbeat_loop, name="{}-heartbeat".format(self._id), daemon=True)
+        heartbeat = threading.Thread(target=self._heartbeat_loop, args=(conn,), name="{}-heartbeat".format(self._id), daemon=True)
         heartbeat.start()
         self._threads.append(heartbeat)
 
@@ -6484,16 +6513,17 @@ class AbaroWorker:
                                  AbaroSerializationError):
             self._conn.send(AbaroProtocol.BROADCAST_ACK, {"id": broadcast_id, "stored": ok})
 
-    def _heartbeat_loop(self) -> None:
+    def _heartbeat_loop(self, conn=None) -> None:
+        target_conn = conn
         while not self._shutdown_requested:
             time.sleep(self._heartbeat_interval)
-            conn = self._conn
-            if conn is None or conn.closed:
+            active = target_conn if target_conn is not None else self._conn
+            if active is None or active.closed or self._conn is not active:
                 return
             stats = self._stats()
             with contextlib.suppress(AbaroNetworkError, AbaroProtocolError, AbaroTimeoutError,
                                      AbaroSerializationError):
-                conn.send(AbaroProtocol.HEARTBEAT, {"stats": stats})
+                active.send(AbaroProtocol.HEARTBEAT, {"stats": stats})
 
     def _stats(self) -> dict:
         with self._tickets_lock:
@@ -6586,40 +6616,46 @@ class AbaroWorker:
 
     def _fetch_block(self, host, port, path) -> bytes:
         key = (host, port)
-        for attempt in (1, 2):
-            with self._fetch_lock:
-                conn = self._fetch_clients.get(key)
-            if conn is None or conn.closed:
-                conn = _open_client_connection(
-                    (host, int(port)), self._token, "worker", info={"id": self._id},
-                    connect_timeout=self._connect_timeout, ssl_ca=self._ssl_ca,
-                    max_message_bytes=self._max_message_bytes,
-                    request_timeout=self._request_timeout,
-                )
-                conn.set_timeout(self._request_timeout)
+        with self._fetch_lock:
+            peer_lock = self._fetch_peer_locks.get(key)
+            if peer_lock is None:
+                peer_lock = threading.Lock()
+                self._fetch_peer_locks[key] = peer_lock
+        with peer_lock:
+            for attempt in (1, 2):
                 with self._fetch_lock:
-                    self._fetch_clients[key] = conn
-            try:
-                conn.send(AbaroProtocol.FETCH_BLOCK, {"path": path})
-                msg_type, payload = conn.recv()
-                if msg_type != AbaroProtocol.FETCH_BLOCK_RESP:
-                    raise AbaroProtocolError(
-                        "unexpected fetch response {}".format(AbaroProtocol.name(msg_type))
+                    conn = self._fetch_clients.get(key)
+                if conn is None or conn.closed:
+                    conn = _open_client_connection(
+                        (host, int(port)), self._token, "worker", info={"id": self._id},
+                        connect_timeout=self._connect_timeout, ssl_ca=self._ssl_ca,
+                        max_message_bytes=self._max_message_bytes,
+                        request_timeout=self._request_timeout,
                     )
-                if not payload.get("ok"):
-                    raise AbaroShuffleFetchError(
-                        "peer {}:{} rejected block {}: {}".format(host, port, path, payload.get("error"))
-                    )
-                return payload.get("data") or b""
-            except (AbaroNetworkError, AbaroProtocolError, AbaroTimeoutError, AbaroSerializationError):
-                with self._fetch_lock:
-                    if self._fetch_clients.get(key) is conn:
-                        self._fetch_clients.pop(key, None)
-                conn.close()
-                if attempt == 2:
-                    raise AbaroShuffleFetchError(
-                        "cannot fetch block {} from {}:{}".format(path, host, port)
-                    ) from None
+                    conn.set_timeout(self._request_timeout)
+                    with self._fetch_lock:
+                        self._fetch_clients[key] = conn
+                try:
+                    conn.send(AbaroProtocol.FETCH_BLOCK, {"path": path})
+                    msg_type, payload = conn.recv()
+                    if msg_type != AbaroProtocol.FETCH_BLOCK_RESP:
+                        raise AbaroProtocolError(
+                            "unexpected fetch response {}".format(AbaroProtocol.name(msg_type))
+                        )
+                    if not payload.get("ok"):
+                        raise AbaroShuffleFetchError(
+                            "peer {}:{} rejected block {}: {}".format(host, port, path, payload.get("error"))
+                        )
+                    return payload.get("data") or b""
+                except (AbaroNetworkError, AbaroProtocolError, AbaroTimeoutError, AbaroSerializationError):
+                    with self._fetch_lock:
+                        if self._fetch_clients.get(key) is conn:
+                            self._fetch_clients.pop(key, None)
+                    conn.close()
+                    if attempt == 2:
+                        raise AbaroShuffleFetchError(
+                            "cannot fetch block {} from {}:{}".format(path, host, port)
+                        ) from None
         raise AbaroShuffleFetchError("cannot fetch block {} from {}:{}".format(path, host, port))
 
     def _drain_tasks(self) -> None:
@@ -6785,7 +6821,12 @@ class AbaroClusterSchedulerBackend(AbaroSchedulerBackend):
         handler = self.completion_handler
         try:
             while not self._stopped:
-                msg_type, payload = self._conn.recv()
+                try:
+                    msg_type, payload = self._conn.recv()
+                except AbaroTimeoutError:
+                    with contextlib.suppress(KeyboardInterrupt):
+                        time.sleep(0.05)
+                    continue
                 if msg_type == AbaroProtocol.TASK_RESULT:
                     current_handler = self.completion_handler or handler
                     if current_handler is None:
@@ -6814,9 +6855,6 @@ class AbaroClusterSchedulerBackend(AbaroSchedulerBackend):
             if not self._stopped:
                 _ABARO_LOG.error("driver lost coordinator connection: %s", exc)
                 self._fail_all(handler, "coordinator connection lost: {}".format(exc))
-        except AbaroTimeoutError:
-            with contextlib.suppress(KeyboardInterrupt):
-                time.sleep(0.1)
 
     def _handle_task_result(self, payload: dict, handler) -> None:
         stage_id = payload.get("stageId")
@@ -6845,6 +6883,10 @@ class AbaroClusterSchedulerBackend(AbaroSchedulerBackend):
                 failure = AbaroWorkerLostError(str(failure))
             elif failure_kind == "shuffle_fetch":
                 failure = AbaroShuffleFetchError(str(failure))
+            elif failure_kind == "block_corrupt":
+                failure = AbaroStorageError(str(failure))
+            elif failure_kind == "timeout":
+                failure = AbaroTimeoutError(str(failure))
             handler(stage_id, task_id, None, failure, False)
 
     def _fail_all(self, handler, message: str) -> None:
@@ -7244,8 +7286,10 @@ def _parse_ddl_type(text: str) -> AbaroType:
     if lowered.startswith("array<") and cleaned.endswith(">"):
         return AbaroArrayType(_parse_ddl_type(cleaned[6:-1]))
     if lowered.startswith("map<") and cleaned.endswith(">"):
-        key_text, _, value_text = cleaned[4:-1].partition(",")
-        return AbaroMapType(_parse_ddl_type(key_text), _parse_ddl_type(value_text))
+        parts = _split_ddl_top(cleaned[4:-1])
+        if len(parts) != 2:
+            raise AbaroSchemaError("invalid map DDL type {!r}".format(cleaned))
+        return AbaroMapType(_parse_ddl_type(parts[0]), _parse_ddl_type(parts[1]))
     if lowered.startswith(("decimal(", "dec(", "numeric(")) and cleaned.endswith(")"):
         params = cleaned[cleaned.index("(") + 1:-1].split(",")
         precision = int(params[0].strip())
@@ -8217,7 +8261,12 @@ class AbaroCast(AbaroExpression):
         self.targetName = target_name
         self.precision = precision
         self.scale = scale
-        self.dataType = _type_from_sql_name(target_name, precision, scale)
+        if isinstance(target_name, AbaroType):
+            self.dataType = target_name
+        elif precision is not None or scale is not None:
+            self.dataType = _type_from_sql_name(target_name, precision, scale)
+        else:
+            self.dataType = _parse_ddl_type(str(target_name))
 
     def children(self) -> list:
         return [self.child]
@@ -8475,6 +8524,18 @@ def _cast_value(value, target: AbaroType, source: AbaroType):
                             _item_source_type(value.get(field.name), AbaroNullType()))
                 for field in target.fields
             )
+        return None
+    if kind is AbaroMapType:
+        if isinstance(value, dict):
+            key_fallback = source.keyType if isinstance(source, AbaroMapType) else AbaroNullType()
+            val_fallback = source.valueType if isinstance(source, AbaroMapType) else AbaroNullType()
+            result = {}
+            for k, v in value.items():
+                ck = _cast_value(k, target.keyType, _item_source_type(k, key_fallback))
+                cv = _cast_value(v, target.valueType, _item_source_type(v, val_fallback))
+                if ck is not None:
+                    result[ck] = cv
+            return result
         return None
     return None
 
@@ -8933,6 +8994,26 @@ class AbaroExpressionAnalyzer:
             if len(expr.args) != 2:
                 raise AbaroAnalysisError("nullif expects exactly 2 arguments")
             return self.resolve(AbaroNullIf(expr.args[0], expr.args[1]))
+        if name == "get_field":
+            if len(expr.args) != 2:
+                raise AbaroAnalysisError("get_field expects exactly 2 arguments")
+            target = self.resolve(expr.args[0])
+            key_expr = self.resolve(expr.args[1])
+            if isinstance(target.dataType, AbaroStructType) and isinstance(key_expr, AbaroLiteral) and isinstance(key_expr.value, str):
+                field_index = _struct_find(target.dataType, key_expr.value) if not self.caseSensitive else target.dataType.indexOf(key_expr.value)
+                if field_index < 0:
+                    raise AbaroAnalysisError(
+                        "struct field '{}' does not exist in {}".format(key_expr.value, target.dataType._simpleString())
+                    )
+                return AbaroBoundFunction(
+                    "get_field", [target, AbaroLiteral(field_index)],
+                    target.dataType.fields[field_index].type, "get_field", "scalar", False,
+                )
+            if isinstance(target.dataType, AbaroMapType):
+                return AbaroBoundFunction(
+                    "get_field", [target, key_expr],
+                    target.dataType.valueType, "get_field", "scalar", False,
+                )
         spec = _lookup_builtin(name)
         if spec is None:
             raise AbaroAnalysisError(
@@ -9862,10 +9943,20 @@ _register_builtin("rlike", "scalar", 2, 2, ["string", "string"], _boolean_return
                       None if arg_fns[0](row) is None or arg_fns[1](row) is None else
                       (re.search(arg_fns[1](row), arg_fns[0](row)) is not None)
                   ))
-_register_builtin("get_field", "scalar", 2, 2, ["any", "string"], lambda types: AbaroNullType(),
-                  lambda arg_fns, arg_types: lambda row: (
-                      None if arg_fns[0](row) is None else arg_fns[0](row).get(arg_fns[1](row))
-                  ))
+def _eval_get_field(val, key):
+    if val is None or key is None:
+        return None
+    if isinstance(key, int) and isinstance(val, (tuple, list)):
+        return val[key] if 0 <= key < len(val) else None
+    if isinstance(val, dict):
+        return val.get(key)
+    if isinstance(val, AbaroRow):
+        return val.asDict(recursive=False).get(key)
+    return None
+
+
+_register_builtin("get_field", "scalar", 2, 2, ["any", "any"], lambda types: AbaroNullType(),
+                  lambda arg_fns, arg_types: lambda row: _eval_get_field(arg_fns[0](row), arg_fns[1](row)))
 
 
 class AbaroFunctions:
@@ -10541,9 +10632,9 @@ class AbaroPlanAnalyzer:
         udf_registry = {}
         if self.session is not None and self.session._udf is not None:
             udf_registry = self.session._udf._functions
-        if isinstance(child, AbaroFilter):
+        if isinstance(child, (AbaroFilter, AbaroSort, AbaroLimit, AbaroOffset, AbaroDistinct, AbaroRepartition, AbaroCachedPlan)):
             inner = child.child
-            while isinstance(inner, AbaroFilter):
+            while isinstance(inner, (AbaroFilter, AbaroSort, AbaroLimit, AbaroOffset, AbaroDistinct, AbaroRepartition, AbaroCachedPlan)):
                 inner = inner.child
             if isinstance(inner, AbaroJoin):
                 return self._analyzer_for(inner)
@@ -10555,14 +10646,19 @@ class AbaroPlanAnalyzer:
         if isinstance(child, AbaroJoin):
             left = child.left
             right = child.right
+            left_qualifiers = _plan_field_qualifiers(left)
             if child.kind in ("left_semi", "left_anti"):
+                if any(q is not None for q in left_qualifiers):
+                    return AbaroJoinExpressionAnalyzer(
+                        left.schema, left_qualifiers, len(left.schema.fields),
+                        self.caseSensitive, udf_registry,
+                    )
                 return AbaroExpressionAnalyzer(
                     left.schema, qualifier=_plan_qualifier(left), case_sensitive=self.caseSensitive,
                     udf_registry=udf_registry,
                 )
             fields = list(left.schema.fields) + list(right.schema.fields)
-            field_qualifiers = [_plan_qualifier(left)] * len(left.schema.fields) + \
-                [_plan_qualifier(right)] * len(right.schema.fields)
+            field_qualifiers = left_qualifiers + _plan_field_qualifiers(right)
             return AbaroJoinExpressionAnalyzer(
                 AbaroSchema(fields), field_qualifiers, len(left.schema.fields),
                 self.caseSensitive, udf_registry,
@@ -10685,7 +10781,9 @@ class AbaroPlanAnalyzer:
         def check_grouped(node):
             if isinstance(node, AbaroBoundFunction) and node.category == "aggregate":
                 return
-            if isinstance(node, AbaroBoundAttribute) and node._key() not in group_keys:
+            if node._key() in group_keys:
+                return
+            if isinstance(node, AbaroBoundAttribute):
                 raise AbaroAnalysisError(
                     "column '{}' must appear in the GROUP BY clause or be used in an aggregate function".format(
                         node._sqlString()
@@ -10808,8 +10906,7 @@ class AbaroPlanAnalyzer:
         right_schema = right.schema
         combined_fields = list(left_schema.fields) + list(right_schema.fields)
         left_offset = len(left_schema.fields)
-        qualifiers = [_plan_qualifier(left)] * len(left_schema.fields) + \
-            [_plan_qualifier(right)] * len(right_schema.fields)
+        qualifiers = _plan_field_qualifiers(left) + _plan_field_qualifiers(right)
         udf_registry = {}
         if self.session is not None and self.session._udf is not None:
             udf_registry = self.session._udf._functions
@@ -10974,6 +11071,18 @@ def _plan_qualifier(plan: AbaroLogicalPlan) -> str | None:
     if isinstance(plan, AbaroSubqueryAlias):
         return plan.alias
     return None
+
+
+def _plan_field_qualifiers(plan: AbaroLogicalPlan) -> list:
+    if isinstance(plan, AbaroSubqueryAlias):
+        return [plan.alias] * len(plan.schema.fields)
+    if isinstance(plan, AbaroJoin):
+        if plan.kind in ("left_semi", "left_anti"):
+            return _plan_field_qualifiers(plan.left)
+        return _plan_field_qualifiers(plan.left) + _plan_field_qualifiers(plan.right)
+    if isinstance(plan, (AbaroFilter, AbaroSort, AbaroLimit, AbaroOffset, AbaroDistinct, AbaroRepartition, AbaroCachedPlan)):
+        return _plan_field_qualifiers(plan.child)
+    return [None] * len(plan.schema.fields)
 
 
 def _expression_display_name(expr: AbaroExpression, position: int) -> str:
@@ -11289,7 +11398,7 @@ class AbaroPlanOptimizer:
             right_pushed = []
         elif join.kind == "right":
             left_pushed = []
-        else:
+        elif join.kind == "full":
             left_pushed = []
             right_pushed = []
         if not left_pushed and not right_pushed:
@@ -11311,8 +11420,8 @@ class AbaroPlanOptimizer:
             return plan
         inner = plan.child
         substitutions = {}
-        for name, expr in inner.items:
-            substitutions[name.lower()] = expr
+        for index, (_, expr) in enumerate(inner.items):
+            substitutions[index] = expr.child if isinstance(expr, AbaroAlias) else expr
         try:
             new_items = [(name, _substitute_aliases(expr, substitutions)) for name, expr in plan.items]
         except AbaroAnalysisError:
@@ -11344,6 +11453,9 @@ class AbaroPlanOptimizer:
         for _, expr in plan.items:
             for attribute in _collect_bound_attributes(expr):
                 referenced.add(attribute.index)
+        if scan.pushedFilter is not None:
+            for attribute in _collect_bound_attributes(scan.pushedFilter):
+                referenced.add(attribute.index)
         if not referenced or len(referenced) >= len(scan.schema.fields):
             return plan
         keep = sorted(referenced)
@@ -11372,10 +11484,20 @@ def _substitute_attributes(expr: AbaroExpression, substitutions: dict) -> AbaroE
 
 def _substitute_aliases(expr: AbaroExpression, substitutions: dict) -> AbaroExpression:
     if isinstance(expr, AbaroBoundAttribute):
-        replacement = substitutions.get(expr.name.lower())
-        if replacement is not None:
-            return replacement
-        return expr
+        if expr.index not in substitutions:
+            raise AbaroAnalysisError("column {} is not produced by the projection below".format(expr.name))
+        replacement = substitutions[expr.index]
+        if expr.path:
+            if isinstance(replacement, AbaroBoundAttribute):
+                return AbaroBoundAttribute(
+                    replacement.index,
+                    replacement.name,
+                    expr.dataType,
+                    replacement.qualifier,
+                    list(replacement.path or []) + list(expr.path),
+                )
+            raise AbaroAnalysisError("cannot substitute path-qualified attribute {}".format(expr.name))
+        return replacement
     children = [_substitute_aliases(child, substitutions) for child in expr.children()]
     return _rebuild_node(expr, children)
 class _SortKey:
@@ -11852,7 +11974,17 @@ class AbaroQueryPlanner:
             return list(grouped.items())
 
         keyed = rows_rdd.mapPartitions(partial)
-        reduced = keyed.reduceByKey(merge_states)
+        if group_width == 0:
+            def emit_global(it):
+                items = list(it)
+                if not items:
+                    yield ((), [init() for init in state_inits])
+                else:
+                    yield from items
+
+            reduced = keyed.reduceByKey(merge_states, numPartitions=1).mapPartitions(emit_global)
+        else:
+            reduced = keyed.reduceByKey(merge_states)
         item_closures = [compile_expression(expr) for _, expr in item_exprs]
 
         def build_row(pair):
@@ -12372,13 +12504,14 @@ def _parse_csv_value(raw, field: AbaroField, options: dict):
 
 
 def _csv_rows(partition_spec, schema: AbaroSchema, options: dict, skip_header: bool,
-              strict: bool, encoding: str):
+              strict: bool, encoding: str, pushed_columns=None):
     delimiter = options.get("sep", options.get("delimiter", ","))
     quote_char = options.get("quote", '"')
     escape_char = options.get("escape", "\\")
     mode = options.get("mode", "PERMISSIVE").upper()
     null_value = options.get("nullValue", "")
     width = len(schema.fields)
+    required_width = (max(pushed_columns) + 1) if pushed_columns else width
     for path, start, end, is_gz in partition_spec:
         lines = _file_lines([(path, start, end, is_gz)], encoding)
         reader = csv.reader(lines, delimiter=delimiter, quotechar=quote_char, escapechar=escape_char)
@@ -12390,18 +12523,19 @@ def _csv_rows(partition_spec, schema: AbaroSchema, options: dict, skip_header: b
         for record in reader:
             if not record:
                 continue
-            if len(record) < width:
+            if len(record) < required_width:
                 if mode == "DROPMALFORMED":
                     continue
-                record = record + [null_value] * (width - len(record))
-            elif len(record) > width:
+                record = record + [null_value] * (required_width - len(record))
+            elif pushed_columns is None and len(record) > width:
                 if mode == "DROPMALFORMED":
                     continue
                 record = record[:width]
             row = []
             valid = True
             for position, field in enumerate(schema.fields):
-                value = _parse_csv_value(record[position], field, options)
+                col_index = pushed_columns[position] if pushed_columns is not None else position
+                value = _parse_csv_value(record[col_index], field, options)
                 if value is None and not field.nullable and mode == "FAILFAST":
                     valid = False
                     break
@@ -12496,6 +12630,7 @@ def _execute_file_scan(plan: AbaroFileScan, session):
         pushed_filter = compile_expression(plan.pushedFilter)
     strict = session.conf.getBool("abaro.sql.strictTyping")
     header = options.get("header", False)
+    pushed_columns = plan.pushedColumns
     spec_partitions = partitions_spec
 
     def compute(ctx, idx):
@@ -12504,7 +12639,8 @@ def _execute_file_scan(plan: AbaroFileScan, session):
             raw_rows = _text_rows(_file_lines(partition, encoding), schema, options)
         elif source_format == "csv":
             skip_header = bool(header)
-            raw_rows = _csv_rows(partition, schema, options, skip_header, strict, encoding)
+            raw_rows = _csv_rows(partition, schema, options, skip_header, strict, encoding,
+                                 pushed_columns=pushed_columns)
         elif source_format == "jsonl":
             raw_rows = _jsonl_rows(_file_lines(partition, encoding), schema, options)
         elif source_format == "json":
@@ -13226,15 +13362,21 @@ class AbaroDataFrame:
                 resolved_column = analyzed.items[0][1]
                 if isinstance(resolved_column, _ExplodeMarker):
                     resolved_column = resolved_column.child
+                display_name = alias_name or "col"
+                existing_names = {f.name.lower() for f in plan.schema.fields}
+                explode_output_name = (
+                    "__abaro_explode_{}_{}".format(position, _uuid_hex()[:6])
+                    if display_name.lower() in existing_names else display_name
+                )
                 explode_node = AbaroExplode(
                     plan, resolved_column,
                     isinstance(explode_expr, _ExplodeOuterExpression),
-                    output_name=alias_name or "col",
+                    output_name=explode_output_name,
                 )
                 new_items = []
                 for name, expr in items:
                     if expr is explode_expr:
-                        new_items.append((alias_name or "col", AbaroUnresolvedAttribute(alias_name or "col")))
+                        new_items.append((display_name, AbaroUnresolvedAttribute(explode_output_name)))
                     else:
                         new_items.append((name, expr))
                 items = new_items
@@ -13431,11 +13573,20 @@ class AbaroDataFrame:
             raise AbaroTypeError("unsupported join 'on' specification {}".format(_type_name(on)))
         if condition is None and normalized != "cross":
             raise AbaroAnalysisError("join requires an 'on' condition unless how='cross'")
-        left_alias = "__abaro_left_{}".format(_uuid_hex()[:6])
-        right_alias = "__abaro_right_{}".format(_uuid_hex()[:6])
+        if isinstance(self._plan, AbaroSubqueryAlias):
+            left_plan = self._plan
+            left_alias = self._plan.alias
+        else:
+            left_alias = "__abaro_left_{}".format(_uuid_hex()[:6])
+            left_plan = AbaroSubqueryAlias(self._plan, left_alias)
+        if isinstance(other._plan, AbaroSubqueryAlias):
+            right_plan = other._plan
+            right_alias = other._plan.alias
+        else:
+            right_alias = "__abaro_right_{}".format(_uuid_hex()[:6])
+            right_plan = AbaroSubqueryAlias(other._plan, right_alias)
         _qualify_join_condition(condition, self._source_id, other._source_id, left_alias, right_alias)
-        plan = AbaroJoin(AbaroSubqueryAlias(self._plan, left_alias),
-                         AbaroSubqueryAlias(other._plan, right_alias), normalized, condition)
+        plan = AbaroJoin(left_plan, right_plan, normalized, condition)
         return AbaroDataFrame(self._session, plan)
 
     def _join_by_names(self, other, names: list, kind: str) -> "AbaroDataFrame":
@@ -15170,6 +15321,7 @@ class AbaroStreamingContext:
         self._checkpoint_dir = self._session.conf.get("abaro.streaming.checkpointDir")
         self._checkpoint_interval = self._session.conf.getInt("abaro.streaming.checkpointIntervalBatches")
         self._next_batch_id = 0
+        self._current_batch_id = 0
         self._dstream_counter = itertools.count(1)
         self._stopped = False
         self._started = False
@@ -15629,6 +15781,7 @@ class AbaroDStream:
             state_rdd = context._stream_states.get(dstream_id)
             if context._state_batches.get(dstream_id) == batch_id and state_rdd is not None:
                 return state_rdd
+            prev_state_rdd = state_rdd
             if state_rdd is None:
                 if initial is not None:
                     state_rdd = context._session.sparkContext.parallelize(list(initial), 1)
@@ -15641,6 +15794,10 @@ class AbaroDStream:
                 lambda pair: (pair[0], _apply_state_update(update_fn, pair[1]))
             ).filter(lambda pair: pair[1] is not None)
             updated.persist()
+            updated.count()
+            if prev_state_rdd is not None:
+                with contextlib.suppress(Exception):
+                    prev_state_rdd.unpersist(blocking=False)
             context._stream_states[dstream_id] = updated
             context._state_batches[dstream_id] = batch_id
             return updated
