@@ -328,7 +328,7 @@ worth knowing:
 
 ## Project details
 
-- **Version**: 1.0.0 (`abaro.__version__`)
+- **Version**: 1.1.0 (`abaro.__version__`)
 - **Size**: one module, ~16,000 lines, ~192 top-level classes, ~230 top-level
   functions, 81 public exports (`abaro.__all__`)
 - **Runtime**: CPython 3.10+ (developed against 3.12); no external dependencies
