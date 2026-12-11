@@ -15,7 +15,7 @@ code and SQL translate with little effort — but Abaro runs on plain CPython, n
 no JVM and no pip-installed packages, and can run either fully in-process
 (`local[*]`) or as a coordinator/worker cluster over TCP.
 
-- Version: 1.0.0
+- Version: 1.1.0
 - License: Apache License 2.0 (see `LICENSE`), Copyright 2026 JafStudio
 - Requirements: Python **3.10+** (uses PEP 604 unions, `zip(..., strict=True)`,
   `types.CellType`); standard library only — no third-party dependencies
